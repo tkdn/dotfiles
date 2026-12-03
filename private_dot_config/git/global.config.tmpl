@@ -13,8 +13,13 @@
 [gpg]
 	format = ssh
 {{ if eq .chezmoi.os "darwin" }}
+{{- if stat "/Applications/Bitwarden.app" }}
+[gpg "ssh"]
+	program = "~/bin/bw-ssh-sign"
+{{- else if stat "/Applications/1Password.app" }}
 [gpg "ssh"]
 	program = "/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
+{{- end }}
 {{ end }}
 [commit]
 	gpgsign = true

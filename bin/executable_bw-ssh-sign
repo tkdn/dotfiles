@@ -1,0 +1,3 @@
+#!/bin/sh
+# git の gpg.ssh.program 用。環境変数 SSH_AUTH_SOCK に依存せず Bitwarden の SSH エージェントで署名・検証する。
+SSH_AUTH_SOCK="$HOME/.bitwarden-ssh-agent.sock" exec /usr/bin/ssh-keygen "$@"
