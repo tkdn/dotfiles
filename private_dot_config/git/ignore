@@ -7,8 +7,8 @@ CLAUDE.local.md
 .npmrc
 
 mise.local.toml
-public/assets/*
 vendor/docker/mysql80/*
 db/*_schema.rb
 **/.claude/settings.local.json
 .worktrees
+docs/superpowers/
