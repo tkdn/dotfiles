@@ -1,221 +1,188 @@
 #!/usr/bin/env node
 /**
- * scan.mjs
- * Node.js バージョン指定箇所をリポジトリ群から走査して JSON で出力する
+ * Node.js のバージョン指定箇所を、リポジトリの git ref から走査して JSON で出力する。
+ * 作業ツリーではなく ref を読むので、ローカルのチェックアウトが古くても既定ブランチの最新を見られる。
  *
  * Usage:
- *   node scan.mjs <root-dir>
+ *   node scan.mjs [--ref <ref>] <path>...
  *
- * Output (stdout):
- *   JSON array of repository scan results
+ *   <path>  リポジトリ、またはリポジトリを直下に並べたディレクトリ
+ *   --ref   読む ref。省略時は origin/<既定ブランチ>(gh repo view で取得)
  */
 
-import fs from 'fs';
-import path from 'path';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 
-const rootDir = process.argv[2] ? path.resolve(process.argv[2]) : process.cwd();
+const args = process.argv.slice(2);
+let refOverride = null;
+const targets = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--ref') refOverride = args[++i];
+  else targets.push(args[i]);
+}
+if (targets.length === 0) targets.push(process.cwd());
 
-// ---- helpers ----
+function run(cmd, cmdArgs, cwd) {
+  return execFileSync(cmd, cmdArgs, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
+}
 
-function readFile(filePath) {
+function isRepo(dir) {
+  // worktree では .git がファイルになる
+  return fs.existsSync(path.join(dir, '.git'));
+}
+
+function defaultRef(repoDir) {
   try {
-    return fs.readFileSync(filePath, 'utf8');
+    const name = run('gh', ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'], repoDir).trim();
+    if (name) return `origin/${name}`;
+  } catch { /* fall through */ }
+  try {
+    return run('git', ['rev-parse', '--abbrev-ref', 'origin/HEAD'], repoDir).trim();
   } catch {
     return null;
   }
 }
 
-function isDirectory(p) {
-  try {
-    return fs.statSync(p).isDirectory();
-  } catch {
-    return false;
-  }
+function majorOf(v) {
+  const m = String(v).match(/(\d+)/);
+  return m ? Number(m[1]) : null;
 }
 
-function fileExists(p) {
-  try {
-    fs.accessSync(p);
-    return true;
-  } catch {
-    return false;
-  }
+function isExact(v) {
+  return /^v?\d+\.\d+\.\d+$/.test(String(v).trim());
 }
 
-// .node-version / .nvmrc を再帰的に探す（depth まで）
-function findNodeVersionFiles(dir, depth = 3) {
-  const results = [];
-  if (depth < 0) return results;
-  let entries;
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return results;
+const SKIP = /(^|\/)(node_modules|vendor|\.git)\//;
+
+function scanRepo(repoDir) {
+  const ref = refOverride ?? defaultRef(repoDir);
+  const result = { repo: path.basename(path.resolve(repoDir)), dir: path.resolve(repoDir), ref, findings: [], notes: [] };
+  if (!ref) {
+    result.notes.push('default branch could not be resolved; pass --ref');
+    return result;
   }
-  for (const entry of entries) {
-    if (entry.name.startsWith('.') && entry.isDirectory()) continue;
-    if (['node_modules', 'vendor', '.git'].includes(entry.name)) continue;
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      results.push(...findNodeVersionFiles(full, depth - 1));
-    } else if (entry.name === '.node-version' || entry.name === '.nvmrc') {
-      const content = readFile(full)?.trim();
-      if (content) results.push({ file: full, version: content });
+  let files;
+  try {
+    files = run('git', ['ls-tree', '-r', '--name-only', ref], repoDir).split('\n').filter(f => f && !SKIP.test(f));
+  } catch {
+    result.notes.push(`git ls-tree failed for ${ref}`);
+    return result;
+  }
+  const show = f => {
+    try { return run('git', ['show', `${ref}:${f}`], repoDir); } catch { return null; }
+  };
+  const add = (kind, file, line, value, extra = {}) =>
+    result.findings.push({ kind, file, line, value, major: majorOf(value), exact: isExact(value), ...extra });
+
+  for (const file of files) {
+    const base = path.posix.basename(file);
+
+    if (base === '.node-version' || base === '.nvmrc') {
+      const v = show(file)?.trim();
+      if (v) add('version-file', file, 1, v);
+      continue;
     }
-  }
-  return results;
-}
 
-// package.json の engines.node を取得
-function getEnginesNode(pkgPath) {
-  const content = readFile(pkgPath);
-  if (!content) return null;
-  try {
-    const pkg = JSON.parse(content);
-    return pkg?.engines?.node ?? null;
-  } catch {
-    return null;
-  }
-}
-
-// .github/**/*.yml から node-version-file / node-version の参照先を収集
-function scanGitHubActions(repoDir) {
-  const githubDir = path.join(repoDir, '.github');
-  if (!isDirectory(githubDir)) return [];
-
-  const results = [];
-
-  function walk(dir) {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else if (entry.name.endsWith('.yml') || entry.name.endsWith('.yaml')) {
-        const content = readFile(full);
-        if (!content) continue;
-        // node-version-file の参照先を抽出
-        const fileRefs = [...content.matchAll(/node-version-file:\s*['"]?([^'"\s]+)['"]?/g)]
-          .map(m => m[1]);
-        // 直接バージョン指定（数値のみ、x.y.z 形式）
-        const directVersions = [...content.matchAll(/node-version:\s*['"]?(\d[\d.x*]*[^'"\s]*)['"]?/g)]
-          .map(m => m[1])
-          .filter(v => !v.startsWith('${{') && v !== 'lts/*');
-
-        if (fileRefs.length > 0 || directVersions.length > 0) {
-          results.push({
-            workflow: path.relative(repoDir, full),
-            nodeVersionFileRefs: fileRefs,
-            directVersions,
-          });
+    if (base === 'package.json') {
+      const text = show(file);
+      let pkg;
+      try { pkg = JSON.parse(text); } catch { continue; }
+      const lineOf = needle => {
+        const i = text.split('\n').findIndex(l => l.includes(needle));
+        return i >= 0 ? i + 1 : null;
+      };
+      if (pkg?.engines?.node) add('engines.node', file, lineOf('"node"'), pkg.engines.node);
+      const runtimes = [pkg?.devEngines?.runtime].flat().filter(Boolean);
+      for (const r of runtimes) {
+        if (r.name === 'node' && r.version) {
+          add('devEngines.runtime', file, lineOf(`"${r.version}"`), r.version, { onFail: r.onFail ?? null });
+          if (r.onFail === 'error') result.notes.push(`${file}: devEngines.runtime onFail=error`);
         }
       }
+      if (pkg?.volta?.node) add('volta.node', file, lineOf(`"${pkg.volta.node}"`), pkg.volta.node);
+      if (pkg?.engineStrict === true) result.notes.push(`${file}: engineStrict is true`);
+      continue;
+    }
+
+    if (base === '.npmrc') {
+      if (/^\s*engine-strict\s*=\s*true/m.test(show(file) ?? '')) result.notes.push(`${file}: engine-strict=true`);
+      continue;
+    }
+
+    if (/^Dockerfile|\.Dockerfile$|^Containerfile/.test(base)) {
+      (show(file) ?? '').split('\n').forEach((l, i) => {
+        // node:<tag> を含むイメージ(docker.io・public.ecr.aws/docker/library など)
+        const from = l.match(/^\s*FROM\s+(?:--platform=\S+\s+)?((?:\S*\/)?node:([^\s@]+)(@sha256:[a-f0-9]+)?)/i);
+        if (from) add('docker-image', file, i + 1, from[2].split('-')[0], { image: from[1], tag: from[2], digest: from[3]?.slice(1) ?? null });
+        const lambda = l.match(/^\s*FROM\s+\S*lambda\/nodejs:(\S+)/i);
+        if (lambda) add('lambda-image', file, i + 1, lambda[1], { image: l.trim().split(/\s+/)[1] });
+        const arg = l.match(/^\s*(?:ARG|ENV)\s+NODE_VERSION[=\s]+["']?([^"'\s]+)/);
+        if (arg) add('docker-arg', file, i + 1, arg[1]);
+        // OS のパッケージで入る Node.js(apt・apk など)。バージョンはディストリビューション任せ
+        if (!/^\s*FROM\b/i.test(l) && /(^|[\s=])nodejs(=\S+)?(\s|$|\\)/.test(l)) {
+          add('os-package', file, i + 1, l.match(/nodejs(=\S+)?/)[0], { exact: false });
+        }
+      });
+      continue;
+    }
+
+    if (/^\.github\//.test(file) && /\.ya?ml$/.test(base)) {
+      (show(file) ?? '').split('\n').forEach((l, i) => {
+        const m = l.match(/node-version:\s*['"]?([^'"\s#]+)/);
+        if (m && !m[1].startsWith('${{')) add('actions-node-version', file, i + 1, m[1]);
+        const lambdaRt = l.match(/runtime:\s*['"]?nodejs(\d+)\.x/);
+        if (lambdaRt) add('lambda-runtime', file, i + 1, `${lambdaRt[1]}.x`);
+      });
+      continue;
+    }
+
+    if (/^aqua(-.*)?\.ya?ml$/.test(base)) {
+      (show(file) ?? '').split('\n').forEach((l, i) => {
+        const m = l.match(/nodejs\/node@v?([^\s"']+)/);
+        if (m) add('aqua', file, i + 1, m[1]);
+      });
+      continue;
+    }
+
+    if (base === '.tool-versions') {
+      (show(file) ?? '').split('\n').forEach((l, i) => {
+        const m = l.match(/^\s*nodejs\s+(\S+)/);
+        if (m) add('tool-versions', file, i + 1, m[1]);
+      });
+      continue;
+    }
+
+    if (/^\.?mise(\.[^.]+)?\.toml$/.test(base)) {
+      (show(file) ?? '').split('\n').forEach((l, i) => {
+        const m = l.match(/^\s*node\s*=\s*["']([^"']+)/);
+        if (m) add('mise', file, i + 1, m[1]);
+      });
+      continue;
+    }
+
+    if (/^(serverless\.ya?ml|template\.ya?ml|.*\.tf)$/.test(base)) {
+      (show(file) ?? '').split('\n').forEach((l, i) => {
+        const m = l.match(/runtime\s*[:=]\s*["']?nodejs(\d+)\.x/);
+        if (m) add('lambda-runtime', file, i + 1, `${m[1]}.x`);
+      });
     }
   }
-
-  walk(githubDir);
-  return results;
+  return result;
 }
 
-// ---- メジャーバージョンを抽出 ----
-function extractMajor(versionStr) {
-  if (!versionStr) return null;
-  const match = versionStr.match(/(\d+)/);
-  return match ? parseInt(match[1], 10) : null;
-}
-
-// ---- 単一リポジトリを走査 ----
-function scanRepo(repoDir) {
-  const repoName = path.basename(repoDir);
-  const findings = [];
-
-  // .node-version / .nvmrc（リポジトリ直下 + サブディレクトリ）
-  const nodeVersionFiles = findNodeVersionFiles(repoDir, 2);
-  for (const { file, version } of nodeVersionFiles) {
-    findings.push({
-      type: 'node-version-file',
-      file: path.relative(repoDir, file),
-      version,
-      major: extractMajor(version),
-    });
+const repoDirs = [];
+for (const t of targets) {
+  const dir = path.resolve(t);
+  if (isRepo(dir)) {
+    repoDirs.push(dir);
+    continue;
   }
-
-  // package.json の engines.node（直下 + 1階層サブディレクトリ）
-  const pkgRoots = [repoDir];
-  try {
-    for (const entry of fs.readdirSync(repoDir, { withFileTypes: true })) {
-      if (entry.isDirectory() && !['node_modules', '.git', 'vendor'].includes(entry.name)) {
-        pkgRoots.push(path.join(repoDir, entry.name));
-      }
-    }
-  } catch { /* ignore */ }
-
-  for (const pkgRoot of pkgRoots) {
-    const pkgPath = path.join(pkgRoot, 'package.json');
-    if (!fileExists(pkgPath)) continue;
-    const enginesNode = getEnginesNode(pkgPath);
-    if (!enginesNode) continue;
-    findings.push({
-      type: 'engines.node',
-      file: path.relative(repoDir, pkgPath),
-      version: enginesNode,
-      major: extractMajor(enginesNode),
-      isRange: /[x*^~><=]/.test(enginesNode) || !/^\d+\.\d+\.\d+$/.test(enginesNode.replace(/^[^0-9]*/, '')),
-    });
-  }
-
-  // GitHub Actions
-  const actions = scanGitHubActions(repoDir);
-  for (const action of actions) {
-    // node-version-file 参照は .node-version や package.json を間接参照しているだけなので
-    // 直接バージョン指定がある場合のみ findings に追加
-    if (action.directVersions.length > 0) {
-      for (const v of action.directVersions) {
-        findings.push({
-          type: 'github-actions-direct',
-          file: action.workflow,
-          version: v,
-          major: extractMajor(v),
-          isRange: /[x*]/.test(v),
-        });
-      }
-    }
-  }
-
-  return { repo: repoName, repoDir, findings };
-}
-
-// ---- メイン ----
-
-// rootDir がリポジトリ群の親か、単一リポジトリかを判定
-// .git が直下にあれば単一リポジトリ
-const isSingleRepo = isDirectory(path.join(rootDir, '.git'));
-
-let repoDirs = [];
-if (isSingleRepo) {
-  repoDirs = [rootDir];
-} else {
-  // 直下ディレクトリをリポジトリとして扱う
-  try {
-    repoDirs = fs.readdirSync(rootDir, { withFileTypes: true })
-      .filter(e => e.isDirectory() && !e.name.startsWith('.'))
-      .map(e => path.join(rootDir, e.name))
-      .filter(d => isDirectory(path.join(d, '.git')) || fileExists(path.join(d, 'package.json')));
-  } catch (e) {
-    process.stderr.write(`Error reading directory: ${e.message}\n`);
-    process.exit(1);
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const child = path.join(dir, e.name);
+    if (e.isDirectory() && !e.name.startsWith('.') && isRepo(child)) repoDirs.push(child);
   }
 }
 
-const results = repoDirs.map(scanRepo).filter(r => r.findings.length > 0);
-
-process.stdout.write(JSON.stringify({
-  rootDir,
-  isSingleRepo,
-  repos: results,
-}, null, 2));
+const repos = repoDirs.map(scanRepo).filter(r => r.findings.length > 0 || r.notes.length > 0);
+process.stdout.write(JSON.stringify({ repos }, null, 2) + '\n');
