@@ -49,7 +49,7 @@ gh label list -R R --search auto-merged-by-renovate-queue --json name
 ## Per-PR loop
 
 1. `gh pr view N -R R --json state,headRefOid,mergeStateStatus,reviewDecision,files`. Not OPEN → "already merged/closed", next.
-2. **Rebase** if `BEHIND` under strict, or `DIRTY`: `bash <this skill's dir>/scripts/request-rebase.sh R N` (prints old head SHA), then wait for `headRefOid` to change. Do nothing else for this PR meanwhile. Record the new SHA as the head.
+2. **Rebase** if `BEHIND` under strict, or `DIRTY`: `bash <this skill's dir>/scripts/request-rebase.sh R N`, then wait for `headRefOid` to differ from the value read in step 1 (read before the request, so a rebase that finishes immediately is still detected). Do nothing else for this PR meanwhile. Record the new SHA as the head.
 3. **Required checks**: `gh pr checks N -R R --required --watch --interval 30` in background (no `--fail-fast`). "no checks reported" right after a rebase is not a pass — wait (Monitor) until a required check appears, then run the watch. Pass = every required check `SUCCESS` or `SKIPPED` (a SKIPPED sentinel like `ok` with `if: failure()` means its dependencies passed). Re-read `headRefOid` before trusting a pass; changed → step 2.
 4. **renovate/artifacts** (hidden by `--required`): `gh pr view N -R R --json statusCheckRollup --jq '.statusCheckRollup[] | select(.context=="renovate/artifacts") | .state'`. FAILURE → stop-and-report.
 5. **Gates** on this head SHA:
